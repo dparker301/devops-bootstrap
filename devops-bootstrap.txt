@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# DevOps Bootstrap for Amazon Linux 2023
+# Installs: Docker, Terraform, AWS CLI v2, kubectl, Ansible + aliases
+# Idempotent + resumable with stamps & a lock.
+set -euo pipefail
+
+# ====== Config (edit as needed) ======
+TF_VERSION="${TF_VERSION:-1.13.5}"     # Terraform pinned version
+ANSIBLE_VERSION="${ANSIBLE_VERSION:-}" # e.g. 9.5.1 (empty = latest)
+TARGET_USER="${TARGET_USER:-${SUDO_USER:-ec2-user}}"
+
+# ====== Logging ======
+LOGDIR="/var/log/devops"
+mkdir -p "$LOGDIR"
+LOGFILE="$LOGDIR/bootstrap_$(date +%F_%H-%M-%S).log"
+exec > >(tee -a "$LOGFILE") 2>&1
+echo "$(date +'%F %T') | === Bootstrap start ==="
+
+# ====== Detect package manager ======
+PKG_MGR="$(command -v dnf || command -v yum)"
+
+# ====== Helpers (idempotency, locking, etc.) ======
+run_once() {  # run_once TASK_ID cmd...
+  local id="$1"; shift
+  local d="/var/lib/bootstrap-stamps"; mkdir -p "$d"
+  local s="$d/$id.ok"
+  [[ -f "$s" ]] && { echo ">> [skip] $id"; return 0; }
+  echo ">> [run]  $id"
+  bash -c "$*"
+  date > "$s"
+}
+
+with_lock() {  # with_lock /var/run/bootstrap.lock cmd...
+  local lock="$1"; shift
+  exec 9>"$lock"
+  flock -n 9 || { echo "Another bootstrap is running; exiting."; exit 0; }
+  bash -c "$*"
+}
+
+append_once() {  # append_once "line" "file"
+  local line="$1" file="$2"
+  grep -qxF "$line" "$file" 2>/dev/null || echo "$line" >> "$file"
+}
+
+need_binary_version() {  # need_binary_version /path/to/bin "1.13.5"
+  local bin="$1" want="${2#v}"
+  [[ ! -x "$bin" ]] && return 0
+  local have; have="$("$bin" version 2>/dev/null | head -1 | sed 's/.* v//; s/+.*//')"
+  [[ "$have" != "$want" ]]
+}
+
+# ====== Base packages ======
+with_lock /var/run/bootstrap.lock "
+  run_once base.pkgs '${PKG_MGR} -y update || true; ${PKG_MGR} -y install curl wget unzip tar gzip jq git vim ca-certificates python3 python3-pip shadow-utils'
+"
+
+# Ensure /usr/local/bin exists
+mkdir -p /usr/local/bin
+chmod 755 /usr/local/bin
+
+# ====== Git identity (optional) ======
+run_once git.config "git config --global user.name 'Leonard Parker' || true; git config --global user.email 'mr.leonard.parker@gmail.com' || true"
+
+# ====== Docker ======
+with_lock /var/run/docker.install.lock "
+  run_once docker.install   '${PKG_MGR} -y install docker'
+  run_once docker.enable    'systemctl enable docker'
+  run_once docker.start     'systemctl start docker'
+  id -nG \"$TARGET_USER\" | grep -qw docker || usermod -aG docker \"$TARGET_USER\" || true
+"
+
+# ====== Terraform (pinned) ======
+if need_binary_version /usr/local/bin/terraform "$TF_VERSION"; then
+  with_lock /var/run/terraform.lock "
+    run_once terraform.${TF_VERSION} '
+      tmpdir=\$(mktemp -d);
+      curl -fsSL -o \"\$tmpdir/terraform.zip\" https://releases.hashicorp.com/terraform/${TF_VERSION}/terraform_${TF_VERSION}_linux_amd64.zip &&
+      unzip -o \"\$tmpdir/terraform.zip\" -d \"\$tmpdir\" &&
+      install -m 0755 \"\$tmpdir/terraform\" /usr/local/bin/terraform &&
+      rm -rf \"\$tmpdir\"
+    '
+  "
+else
+  echo ">> [ok] Terraform already at ${TF_VERSION}"
+fi
+
+# ====== AWS CLI v2 ======
+command -v aws >/dev/null 2>&1 || with_lock /var/run/awscli.lock "
+  run_once awscli.v2 '
+    tmpdir=\$(mktemp -d);
+    curl -fsSL -o \"\$tmpdir/awscliv2.zip\" https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip &&
+    unzip -q \"\$tmpdir/awscliv2.zip\" -d \"\$tmpdir\" &&
+    \"\$tmpdir\"/aws/install &&
+    rm -rf \"\$tmpdir\"
+  '
+"
+
+# ====== kubectl (latest stable if not present) ======
+if ! command -v kubectl >/dev/null 2>&1; then
+  with_lock /var/run/kubectl.lock "
+    run_once kubectl.install '
+      v=\$(curl -Ls https://dl.k8s.io/release/stable.txt) &&
+      curl -fsSLo /usr/local/bin/kubectl https://dl.k8s.io/release/\$v/bin/linux/amd64/kubectl &&
+      chmod 0755 /usr/local/bin/kubectl
+    '
+  "
+else
+  echo ">> [ok] kubectl already installed"
+fi
+
+# ====== Ansible (pip) ======
+with_lock /var/run/ansible.lock "
+  run_once pip.upgrade       'python3 -m pip install --upgrade pip setuptools wheel'
+  if [[ -n \"${ANSIBLE_VERSION}\" ]]; then
+    run_once ansible.${ANSIBLE_VERSION} 'python3 -m pip install --upgrade ansible==${ANSIBLE_VERSION}'
+  else
+    run_once ansible.latest  'python3 -m pip install --upgrade ansible'
+  fi
+"
+
+# ====== Aliases ======
+AL_FILE="/home/${TARGET_USER}/.bash_aliases"
+RC_FILE="/home/${TARGET_USER}/.bashrc"
+touch "$AL_FILE" "$RC_FILE"
+append_once "alias tf='terraform'" "$AL_FILE"
+append_once "alias k='kubectl'"    "$AL_FILE"
+append_once 'if [ -f ~/.bash_aliases ]; then . ~/.bash_aliases; fi' "$RC_FILE"
+chown "${TARGET_USER}:${TARGET_USER}" "$AL_FILE" "$RC_FILE" || true
+
+# ====== Versions report ======
+echo "========== Installed Versions =========="
+git --version           || true
+terraform -version      || true
+ansible --version       || true
+docker --version        || true
+aws --version           || true
+kubectl version --client || true
+echo "========================================"
+echo "Note: If '$TARGET_USER' was newly added to 'docker' group, log out/in or run: newgrp docker"
+echo "$(date +'%F %T') | === Bootstrap complete ==="
